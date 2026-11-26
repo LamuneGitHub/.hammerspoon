@@ -566,12 +566,20 @@ function bindForApps(targetApps, mods, key, callback)
     return hk
 end
 
+
+-- =========================================================================
+-- 0. 활성 앱 경로 추출 공통 헬퍼 함수
+-- =========================================================================
+
+-- URL 인코딩된 문자열(%20 등)을 일반 UTF-8 문자열로 디코딩
 function decodeURI(str)
     return (str:gsub("%%(%x%x)", function(hex)
         return string.char(tonumber(hex, 16))
     end))
 end
 
+-- Finder에서 선택된 항목(파일/폴더)들의 POSIX 경로를 반환
+-- 선택된 항목이 없으면 현재 활성 Finder 창 폴더 경로를, 창이 없으면 바탕화면 경로를 반환
 function getFinderPath()
     local script = [[
         tell application "Finder"
@@ -599,6 +607,7 @@ function getFinderPath()
     return nil
 end
 
+-- macOS 접근성 API(AXDocument)를 통해 지정된 앱의 포커스된 창에 연결된 파일/문서 경로 추출
 function getAXDocumentPath(app)
     local axApp = hs.axuielement.applicationElement(app)
     if not axApp then return nil end
@@ -612,6 +621,7 @@ function getAXDocumentPath(app)
     return nil
 end
 
+-- 현재 최상단 활성 앱(Finder 또는 일반 문서/이미지 뷰어)의 대상 경로를 통합 반환
 function getActiveAppDocumentPath()
     local app = hs.application.frontmostApplication()
     if not app then return nil end
@@ -623,3 +633,5 @@ function getActiveAppDocumentPath()
     end
     return nil
 end
+
+---------------------------------------

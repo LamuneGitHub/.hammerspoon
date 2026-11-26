@@ -2,20 +2,7 @@
 [프로그램 목적 및 핵심 기능 요약]
 Finder, qView 등 macOS 앱에서 선택·열람 중인 파일을 단축키와 오버레이 화면으로
 빠르게 이동·복사·삭제·실행 취소(Undo)할 수 있는 Hammerspoon 파일 관리 모듈입니다.
-외부 설정 파일(quick_filer.ini) 읽기 및 불리언 옵션 저장을 공통 INI 유틸리티(lamune_ini.lua)로 통합했습니다.
-
----
-# quick_filer.lua 상세 설명
-
-## 1. 의존성
-* `lamune_ini.lua` (`~/.hammerspoon/lamune_ini.lua`에 배치)
-* 선택 사항: `ModeManager`, `curStates`, `BROWN` (미사용 환경 폴백 지원)
-
-## 2. 주요 리팩토링 사항
-* `M.loadConfig()`의 파일 파싱 로직을 `IniUtil.parse()` 호출로 대체했습니다.
-* `updateIniBooleanSetting()`의 파일 수정 로직을 `IniUtil.updateKey()` 호출로 대체했습니다.
-* 기존 `quick_filer.ini`의 `//` 주석 규칙과 모든 기존 주석/기능을 그대로 유지합니다.
----
+외부 설정 파일(quick_filer.ini) 읽기 및 설정 저장을 공통 INI 유틸리티(lamune_ini.lua)로 통합했습니다.
 ]]
 
 local IniUtil = require("lamune_ini")
@@ -120,8 +107,8 @@ function M.loadConfig()
     return true
 end
 
--- INI 파일 내 [Settings] 섹션의 불리언 설정값을 갱신하고 저장하는 공통 헬퍼
-local function updateIniBooleanSetting(keyName, newValue)
+-- INI 파일 내 [Settings] 섹션의 설정값을 갱신하고 저장하는 공통 헬퍼
+local function updateIniSetting(keyName, newValue)
     return IniUtil.updateKey(iniPath, "Settings", keyName, newValue, quickFilerIniOpts)
 end
 
@@ -129,7 +116,7 @@ end
 local function toggleUseRootBaseDir()
     local newValue = not useRootBaseDir
     useRootBaseDir = newValue
-    updateIniBooleanSetting("useRootBaseDir", newValue)
+    updateIniSetting("useRootBaseDir", newValue)
 
     local statusMsg = newValue
         and ("ON (" .. (rootBaseDir ~= "" and rootBaseDir or "경로 미지정") .. ")")
@@ -141,9 +128,55 @@ end
 local function toggleUseParentBaseDir()
     local newValue = not useParentBaseDir
     useParentBaseDir = newValue
-    updateIniBooleanSetting("useParentBaseDir", newValue)
+    updateIniSetting("useParentBaseDir", newValue)
 
     hs.alert.show("useParentBaseDir: " .. (newValue and "ON (부모 폴더 기준)" or "OFF (현재 폴더 기준)"), 1.0)
+end
+
+-- 현재 활성 앱에서 선택된 파일의 부모 폴더 또는 선택된 폴더 자체를 rootBaseDir로 지정하고 INI에 반영 (F9)
+local function setRootBaseDirFromCurrentSelection()
+    local rawPaths = getActiveAppDocumentPath()
+    if not rawPaths or rawPaths == "" then
+        hs.alert.show("현재 선택된 파일이나 폴더 경로를 가져올 수 없습니다.", 1.2)
+        return false
+    end
+
+    -- 다중 선택인 경우 첫 번째 경로를 기준으로 사용
+    local firstPath = rawPaths:match("^([^\r\n]+)")
+    if not firstPath then return false end
+    firstPath = firstPath:gsub("/+$", "")
+    if firstPath == "" then firstPath = "/" end
+
+    local attrMode = hs.fs.attributes(firstPath, "mode")
+    local targetDir = nil
+
+    if attrMode == "directory" then
+        -- 선택된 항목이 폴더인 경우 해당 폴더 경로를 그대로 사용
+        targetDir = firstPath
+    elseif attrMode == "file" then
+        -- 선택된 항목이 파일인 경우 해당 파일이 속한 부모 폴더 경로 추출
+        targetDir = firstPath:match("^(.*)/[^/]+$") or "/"
+    else
+        hs.alert.show("유효한 파일 또는 폴더 경로가 아닙니다.", 1.2)
+        return false
+    end
+
+    -- 홈 디렉토리 경로는 가독성을 위해 '~'로 축약 (선택 사항)
+    local homeDir = os.getenv("HOME")
+    local displayOrSaveDir = targetDir
+    if homeDir and targetDir:sub(1, #homeDir) == homeDir then
+        local suffix = targetDir:sub(#homeDir + 1)
+        displayOrSaveDir = (suffix == "" and "~") or ("~" .. suffix)
+    end
+
+    -- rootBaseDir 갱신 및 useRootBaseDir 자동 활성화 후 INI 저장
+    rootBaseDir = displayOrSaveDir
+    useRootBaseDir = true
+    updateIniSetting("rootBaseDir", rootBaseDir)
+    updateIniSetting("useRootBaseDir", true)
+
+    hs.alert.show("rootBaseDir 변경됨:\n" .. rootBaseDir, 1.2)
+    return true
 end
 
 -- =========================================================================
@@ -211,17 +244,11 @@ local function getSelectedFiles()
     -- [2] qView 및 문서/이미지 뷰어: AXDocument 속성 또는 창 제목에서 경로 추출
     local win = frontApp:focusedWindow()
     if win then
-        local axWin = hs.axuielement.windowElement(win)
-        if axWin then
-            local docUrl = axWin:attributeValue("AXDocument")
-            if docUrl and type(docUrl) == "string" and docUrl:match("^file://") then
-                local decoded = hs.http.urlParts(docUrl).path
-                if decoded and hs.fs.attributes(decoded) then
-                    table.insert(files, decoded)
-                    lastSelectedDir = decoded:match("^(.*)/[^/]+$") or lastSelectedDir
-                    return files
-                end
-            end
+        local docPath = getAXDocumentPath(frontApp)
+        if docPath and hs.fs.attributes(docPath) then
+            table.insert(files, docPath)
+            lastSelectedDir = docPath:match("^(.*)/[^/]+$") or lastSelectedDir
+            return files
         end
 
         local title = win:title() or ""
@@ -398,7 +425,7 @@ local function showDestinationOverlay(mode, files)
     local rowHeight = 30
     local headerHeight = 92
     local footerHeight = 35
-    local width = 660
+    local width = 680
     local height = headerHeight + (#destOrder * rowHeight) + footerHeight
 
     overlayCanvas = hs.canvas.new({
@@ -445,10 +472,10 @@ local function showDestinationOverlay(mode, files)
         frame = { x = 20, y = 14, w = width - 40, h = 24 }
     }
 
-    -- useRootBaseDir 현재 상태 표시 (F10으로 즉시 토글 가능, 최우선 적용)
+    -- useRootBaseDir 현재 상태 표시 (F10 토글, F9로 현재 선택 경로 지정)
     local rootDirStatusText = useRootBaseDir
-        and string.format("[F10] 루트 폴더 사용 (useRootBaseDir = ON: %s)", rootBaseDir ~= "" and rootBaseDir or "미지정")
-        or "[F10] 루트 폴더 사용 (useRootBaseDir = OFF)"
+        and string.format("[F10] 루트 폴더 사용 (ON: %s)  |  [F9] 현재 위치로 지정", rootBaseDir ~= "" and rootBaseDir or "미지정")
+        or string.format("[F10] 루트 폴더 사용 (OFF: %s)  |  [F9] 현재 위치로 지정", rootBaseDir ~= "" and rootBaseDir or "미지정")
     local rootDirStatusColor = useRootBaseDir
         and { red = 0.4, green = 0.85, blue = 1.0, alpha = 1.0 }
         or { white = 0.65, alpha = 0.85 }
@@ -506,7 +533,7 @@ local function showDestinationOverlay(mode, files)
     -- 하단 조작 안내 문구
     overlayCanvas[idx] = {
         type = "text",
-        text = "ESC/Enter/F12/Cmd+Ctrl+/: 닫기 | [F10]: 루트폴더 | [F11]: 부모폴더 | [m]: INI 편집",
+        text = "ESC/Enter/F12: 닫기 | [F9]: 루트경로 지정 | [F10]: 루트토글 | [F11]: 부모토글 | [m]: INI 편집",
         textSize = 11,
         textColor = { white = 0.65, alpha = 0.9 },
         frame = { x = 20, y = height - 26, w = width - 40, h = 20 }
@@ -538,6 +565,14 @@ local function showDestinationOverlay(mode, files)
         -- [닫기] Cmd + Ctrl + /
         elseif flags.cmd and flags.ctrl and not flags.alt and not flags.shift and keyCode == hs.keycodes.map["/"] then
             closeOverlay()
+            return true
+        -- [루트 경로 지정] F9 키 : 현재 선택된 파일/폴더의 폴더 경로로 rootBaseDir 업데이트 후 오버레이 갱신
+        elseif not flags.cmd and not flags.ctrl and not flags.alt and not flags.shift and keyCode == hs.keycodes.map["f9"] then
+            hs.timer.doAfter(0, function()
+                if setRootBaseDirFromCurrentSelection() then
+                    showDestinationOverlay(mode, files)
+                end
+            end)
             return true
         -- [옵션 토글] F10 키 : useRootBaseDir 즉시 토글 후 오버레이 화면 갱신
         elseif not flags.cmd and not flags.ctrl and not flags.alt and not flags.shift and keyCode == hs.keycodes.map["f10"] then
@@ -573,15 +608,12 @@ end
 -- =========================================================================
 
 -- 파일 작업 트리거
--- rawDestPath가 nil이고 mode가 "move"인 경우(목적 폴더 선택 화면 호출):
---   선택된 파일이 있으면 이동(move) 모드로, 선택된 파일이 없으면 조회(view) 모드로 오버레이 표시
 function M.trigger(mode, rawDestPath)
     hs.timer.doAfter(0, function()
         M.loadConfig()
         local files = getSelectedFiles()
 
         if #files == 0 then
-            -- 목적 폴더 선택 화면 호출 시 선택된 파일이 없더라도 조회/설정 편집이 가능하도록 view 모드로 표시
             if not rawDestPath and mode == "move" then
                 showDestinationOverlay("view", {})
             else
@@ -619,7 +651,6 @@ function M.toggleMode()
     if ModeManager then
         ModeManager.toggle("filer")
     else
-        -- ModeManager 미사용 환경 폴백
         if isFileManageMode then
             exitFileManageMode()
             disable_menubar_show()
@@ -704,98 +735,115 @@ function M.init()
             label = "File Manage 🇺🇸 ABC",
             color = BROWN,
             forceEnglish = true,
-            alertMessage = "🟢 파일 관리 모드 ON\n[키]: 이동 | [Shift+키]: 복사 | [/]: 삭제 | [F12]: 목적 폴더 | [ESC]: 종료",
+            alertMessage = "🟢 파일 관리 모드 ON\n[키]: 이동 | [Shift+키]: 복사 | [Shift단독]: → | [Space]: ← | [/]: 삭제 | [F12]: 목적 폴더 | [ESC]: 종료",
             alertDuration = 2.0,
             onEnter = enterFileManageMode,
             onExit = exitFileManageMode,
         })
     end
 
-    -- 재초기화 시 기존 이벤트 탭 정리
     if globalHotkeyTap then
         globalHotkeyTap:stop()
     end
 
-    globalHotkeyTap = hs.eventtap.new({ hs.eventtap.event.types.keyDown }, function(event)
-        -- 오버레이가 열려 있을 때는 overlayKeyTap이 키 입력을 전담하므로 통과시킴
-        if overlayCanvas then return false end
+    local shiftSoloPending = false
 
+    globalHotkeyTap = hs.eventtap.new({
+        hs.eventtap.event.types.keyDown,
+        hs.eventtap.event.types.flagsChanged
+    }, function(event)
+        if overlayCanvas then
+            shiftSoloPending = false
+            return false
+        end
+
+        local eventType = event:getType()
         local flags = event:getFlags()
+
+        -- [0] 파일 관리 모드에서 Shift 단독 키 처리 -> 오른쪽 화살표
+        if eventType == hs.eventtap.event.types.flagsChanged then
+            if isFileManageMode then
+                if flags.shift and not flags.cmd and not flags.ctrl and not flags.alt then
+                    shiftSoloPending = true
+                elseif not flags.shift then
+                    if shiftSoloPending then
+                        shiftSoloPending = false
+                        hs.timer.doAfter(0, function()
+                            hs.eventtap.keyStroke({}, "right", 0)
+                        end)
+                    end
+                else
+                    shiftSoloPending = false
+                end
+            else
+                shiftSoloPending = false
+            end
+            return false
+        end
+
+        if shiftSoloPending then
+            shiftSoloPending = false
+        end
+
         local keyCode = event:getKeyCode()
 
-        -- -----------------------------------------------------------------
-        -- [A] 모드 전환 단축키 (일반모드 / 파일관리모드 공통)
-        -- -----------------------------------------------------------------
-
-        -- Cmd + Alt + F13 : 파일 관리 모드 <-> 영문 모드 토글
+        -- [A] 모드 전환 단축키
         if flags.cmd and not flags.ctrl and flags.alt and not flags.shift and keyCode == hs.keycodes.map["f13"] then
             hs.timer.doAfter(0, function() M.toggleMode() end)
             return true
 
-        -- -----------------------------------------------------------------
-        -- [B] 공통 조합 단축키 (일반모드 / 파일관리모드 동일 동작)
-        -- -----------------------------------------------------------------
-
-        -- Cmd + Ctrl + / : 목적 폴더 선택 화면 호출 (이동 모드, 선택 파일 없으면 조회 모드)
+        -- [B] 공통 조합 단축키
         elseif flags.cmd and flags.ctrl and not flags.alt and not flags.shift and keyCode == hs.keycodes.map["/"] then
             M.trigger("move", nil)
             return true
 
-        -- Cmd + Ctrl + Shift + / : 목적 폴더 선택 화면 호출 (복사 모드)
         elseif flags.cmd and flags.ctrl and not flags.alt and flags.shift and keyCode == hs.keycodes.map["/"] then
             M.trigger("copy", nil)
             return true
 
-        -- Cmd + Ctrl + Alt + / : 선택 파일 휴지통으로 삭제
         elseif flags.cmd and flags.ctrl and flags.alt and not flags.shift and keyCode == hs.keycodes.map["/"] then
             M.trigger("delete", nil)
             return true
 
-        -- Cmd + Ctrl + O : 현재 선택/열람 중인 파일을 Finder에서 보기
         elseif flags.cmd and flags.ctrl and not flags.alt and not flags.shift and keyCode == hs.keycodes.map["o"] then
             M.revealInFinder()
             return true
 
-        -- Cmd + Ctrl + Shift + Z : 마지막 파일 작업 실행 취소 (Undo)
         elseif flags.cmd and flags.ctrl and not flags.alt and flags.shift and keyCode == hs.keycodes.map["z"] then
             hs.timer.doAfter(0, function() M.undoLastAction() end)
             return true
 
-        -- -----------------------------------------------------------------
         -- [C] "파일 관리 모드" 활성화 시 단독 키 처리
-        -- -----------------------------------------------------------------
+        elseif isFileManageMode and not flags.cmd and not flags.ctrl and not flags.alt and not flags.shift and keyCode == hs.keycodes.map["space"] then
+            hs.timer.doAfter(0, function()
+                hs.eventtap.keyStroke({}, "left", 0)
+            end)
+            return true
 
-        -- ESC : 파일 관리 모드 종료 (오버레이가 닫혀 있을 때만 동작)
         elseif isFileManageMode and not flags.cmd and not flags.ctrl and not flags.alt and not flags.shift and keyCode == hs.keycodes.map["escape"] then
             hs.timer.doAfter(0, function() M.toggleMode() end)
             return true
 
-        -- F12 : 목적 폴더 선택 화면 호출
         elseif isFileManageMode and not flags.cmd and not flags.ctrl and not flags.alt and not flags.shift and keyCode == hs.keycodes.map["f12"] then
             M.trigger("move", nil)
             return true
 
-        -- o : 현재 선택/열람 중인 파일을 Finder에서 보기
         elseif isFileManageMode and not flags.cmd and not flags.ctrl and not flags.alt and not flags.shift and keyCode == hs.keycodes.map["o"] then
             M.revealInFinder()
             return true
 
-        -- p : 마지막으로 작업한 폴더를 Finder에서 열기
         elseif isFileManageMode and not flags.cmd and not flags.ctrl and not flags.alt and not flags.shift and keyCode == hs.keycodes.map["p"] then
             M.openLastFolderInFinder()
             return true
 
-        -- / : 선택 파일 휴지통으로 삭제
         elseif isFileManageMode and not flags.cmd and not flags.ctrl and not flags.alt and not flags.shift and keyCode == hs.keycodes.map["/"] then
             M.trigger("delete", nil)
             return true
 
-        -- Delete (Backspace) : 마지막 파일 작업 실행 취소 (Undo)
         elseif isFileManageMode and not flags.cmd and not flags.ctrl and not flags.alt and keyCode == hs.keycodes.map["delete"] then
             hs.timer.doAfter(0, function() M.undoLastAction() end)
             return true
 
-        -- 등록된 목적지 단축키 (단독: 즉시 이동 / Shift+키: 즉시 복사)
         elseif isFileManageMode and not flags.cmd and not flags.ctrl and not flags.alt then
             local baseChar = getBaseCharFromKeyCode(keyCode)
             if baseChar and destinations[baseChar] then
