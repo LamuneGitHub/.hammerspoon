@@ -17,6 +17,7 @@ bindForApps({ "chrome", "ego" }, {"cmd", "ctrl"}, "/", download_image)    -- 웹
 bindForApps({ "Obsidian" }, {"cmd", "shift"}, "p", obsidian_fn01)    -- 웹 주소 입력
 bindForApps({ "Obsidian" }, {"cmd", "shift"}, ".", obsidian_fn02)    -- bsidian local 이미지 -> 웹이미지
 bindForApps({ "Finder" }, {}, "escape", function()   toggleApplication("Finder") end )    
+bindForApps({ "qView" }, {"cmd"}, "up", function()   hs.eventtap.keyStroke({ "cmd" }, "q", 0) end )    
 
 
 

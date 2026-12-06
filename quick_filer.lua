@@ -10,6 +10,16 @@ local IniUtil = require("lamune_ini")
 local M = {}
 
 -- =========================================================================
+-- 디버그 로그 설정 (필요 시 true로 변경하여 콘솔 확인)
+-- =========================================================================
+local DEBUG = false
+local function dlog(fmt, ...)
+    if DEBUG then
+        hs.printf("[QF Debug] " .. fmt, ...)
+    end
+end
+
+-- =========================================================================
 -- 전역 상태 및 설정 변수
 -- =========================================================================
 local iniPath = os.getenv("HOME") .. "/.hammerspoon/quick_filer.ini"
@@ -34,10 +44,89 @@ local overlayKeyTap = nil      -- 오버레이 전용 키 이벤트 가로채기
 local globalHotkeyTap = nil    -- 전역 키 이벤트 가로채기 객체
 
 -- =========================================================================
+-- 0. 활성 앱 경로 추출, 키 변환 및 셸 이스케이프 공통 헬퍼 함수
+-- =========================================================================
+
+-- 셸 명령어 인자 안전 이스케이프 ('$' 변수 확장 및 특수문자 해석 완전 차단)
+local function shellEscape(str)
+    return "'" .. tostring(str):gsub("'", "'\\''") .. "'"
+end
+
+-- 물리 keyCode를 소문자 단일 문자로 변환하는 헬퍼 (한/영 입력기 무관 키 매칭용)
+local function getBaseCharFromKeyCode(keyCode)
+    local keyStr = hs.keycodes.map[keyCode]
+    if keyStr and #keyStr == 1 then
+        return keyStr:lower()
+    end
+    return nil
+end
+
+-- URL 인코딩된 문자열(%20 등)을 일반 UTF-8 문자열로 디코딩
+function decodeURI(str)
+    return (str:gsub("%%(%x%x)", function(hex)
+        return string.char(tonumber(hex, 16))
+    end))
+end
+
+-- Finder에서 선택된 항목(파일/폴더)들의 POSIX 경로를 반환
+function getFinderPath()
+    local script = [[
+        tell application "Finder"
+            set sel to selection
+            if (count of sel) > 0 then
+                set paths to {}
+                repeat with f in sel
+                    set end of paths to POSIX path of (f as alias)
+                end repeat
+                set AppleScript's text item delimiters to linefeed
+                return paths as text
+            else
+                try
+                    return POSIX path of (target of front window as alias)
+                on error
+                    return POSIX path of (path to desktop)
+                end try
+            end if
+        end tell
+    ]]
+    local ok, result = hs.osascript.applescript(script)
+    if ok and result and result ~= "" then
+        return result
+    end
+    return nil
+end
+
+-- macOS 접근성 API(AXDocument)를 통해 지정된 앱의 포커스된 창에 연결된 파일/문서 경로 추출
+function getAXDocumentPath(app)
+    local axApp = hs.axuielement.applicationElement(app)
+    if not axApp then return nil end
+    local axWin = axApp:attributeValue("AXFocusedWindow")
+    if not axWin then return nil end
+    local doc = axWin:attributeValue("AXDocument")
+    if doc and type(doc) == "string" and doc ~= "" then
+        local path = doc:gsub("^file://localhost", ""):gsub("^file://", "")
+        return decodeURI(path)
+    end
+    return nil
+end
+
+-- 현재 최상단 활성 앱(Finder 또는 일반 문서/이미지 뷰어)의 대상 경로를 통합 반환
+function getActiveAppDocumentPath()
+    local app = hs.application.frontmostApplication()
+    if not app then return nil end
+    local path = (app:bundleID() == "com.apple.finder")
+        and getFinderPath()
+        or getAXDocumentPath(app)
+    if path then
+        return path:gsub("%s+$", "")
+    end
+    return nil
+end
+
+-- =========================================================================
 -- 1. INI 설정 파일 열기, 로드 및 옵션 저장
 -- =========================================================================
 
--- 설정 파일(quick_filer.ini)을 기본 편집기로 열기 (파일이 없으면 기본 템플릿 생성)
 function M.openConfig()
     if not hs.fs.attributes(iniPath) then
         local defaultIni = [[
@@ -61,15 +150,13 @@ rootBaseDir = ~/Downloads
             f:close()
         end
     end
-    hs.execute(string.format('open %q', iniPath))
+    hs.execute("open " .. shellEscape(iniPath))
 end
 
--- INI 파일 파싱 및 내부 설정 갱신 (공통 IniUtil 사용)
 function M.loadConfig()
     destinations = {}
     destOrder = {}
 
-    -- 리로드 시 설정값 기본값으로 초기화
     showNotification = true
     useParentBaseDir = false
     useRootBaseDir = false
@@ -77,19 +164,21 @@ function M.loadConfig()
 
     local iniData = IniUtil.parse(iniPath, quickFilerIniOpts)
     if not iniData then
+        dlog("loadConfig 실패: iniData가 nil입니다. (%s)", iniPath)
         hs.alert.show("quick_filer.ini 파일을 찾을 수 없습니다. 생성 후 엽니다.")
         M.openConfig()
         return false
     end
 
-    -- [Destinations] 섹션 로드 (파일에 적힌 순서 유지)
-    for _, entry in ipairs(iniData.sections.Destinations or {}) do
+    -- [Destinations] 섹션 로드
+    local destList = iniData.sections.Destinations or {}
+    for _, entry in ipairs(destList) do
         local k = entry.key:lower()
         destinations[k] = entry.value
         table.insert(destOrder, { key = k, path = entry.value })
     end
 
-    -- [Settings] 섹션 로드 (대소문자 무시 조회)
+    -- [Settings] 섹션 로드
     local settingsMap = iniData.map.Settings or {}
     if settingsMap["show_notification"] ~= nil then
         showNotification = (settingsMap["show_notification"]:lower() == "true")
@@ -107,12 +196,10 @@ function M.loadConfig()
     return true
 end
 
--- INI 파일 내 [Settings] 섹션의 설정값을 갱신하고 저장하는 공통 헬퍼
 local function updateIniSetting(keyName, newValue)
     return IniUtil.updateKey(iniPath, "Settings", keyName, newValue, quickFilerIniOpts)
 end
 
--- INI 파일 내 useRootBaseDir 값을 즉시 토글하고 파일에 반영 (F10)
 local function toggleUseRootBaseDir()
     local newValue = not useRootBaseDir
     useRootBaseDir = newValue
@@ -124,7 +211,6 @@ local function toggleUseRootBaseDir()
     hs.alert.show("useRootBaseDir: " .. statusMsg, 1.0)
 end
 
--- INI 파일 내 useParentBaseDir 값을 즉시 토글하고 파일에 반영 (F11)
 local function toggleUseParentBaseDir()
     local newValue = not useParentBaseDir
     useParentBaseDir = newValue
@@ -133,7 +219,6 @@ local function toggleUseParentBaseDir()
     hs.alert.show("useParentBaseDir: " .. (newValue and "ON (부모 폴더 기준)" or "OFF (현재 폴더 기준)"), 1.0)
 end
 
--- 현재 활성 앱에서 선택된 파일의 부모 폴더 또는 선택된 폴더 자체를 rootBaseDir로 지정하고 INI에 반영 (F9)
 local function setRootBaseDirFromCurrentSelection()
     local rawPaths = getActiveAppDocumentPath()
     if not rawPaths or rawPaths == "" then
@@ -141,7 +226,6 @@ local function setRootBaseDirFromCurrentSelection()
         return false
     end
 
-    -- 다중 선택인 경우 첫 번째 경로를 기준으로 사용
     local firstPath = rawPaths:match("^([^\r\n]+)")
     if not firstPath then return false end
     firstPath = firstPath:gsub("/+$", "")
@@ -151,17 +235,14 @@ local function setRootBaseDirFromCurrentSelection()
     local targetDir = nil
 
     if attrMode == "directory" then
-        -- 선택된 항목이 폴더인 경우 해당 폴더 경로를 그대로 사용
         targetDir = firstPath
     elseif attrMode == "file" then
-        -- 선택된 항목이 파일인 경우 해당 파일이 속한 부모 폴더 경로 추출
         targetDir = firstPath:match("^(.*)/[^/]+$") or "/"
     else
         hs.alert.show("유효한 파일 또는 폴더 경로가 아닙니다.", 1.2)
         return false
     end
 
-    -- 홈 디렉토리 경로는 가독성을 위해 '~'로 축약 (선택 사항)
     local homeDir = os.getenv("HOME")
     local displayOrSaveDir = targetDir
     if homeDir and targetDir:sub(1, #homeDir) == homeDir then
@@ -169,7 +250,6 @@ local function setRootBaseDirFromCurrentSelection()
         displayOrSaveDir = (suffix == "" and "~") or ("~" .. suffix)
     end
 
-    -- rootBaseDir 갱신 및 useRootBaseDir 자동 활성화 후 INI 저장
     rootBaseDir = displayOrSaveDir
     useRootBaseDir = true
     updateIniSetting("rootBaseDir", rootBaseDir)
@@ -183,7 +263,6 @@ end
 -- 2. 경로 계산 및 현재 선택된 파일 추출
 -- =========================================================================
 
--- 상대경로/물결표(~)를 실제 절대경로로 변환
 local function resolvePath(rawPath, baseDir)
     local path = rawPath:gsub("^~", os.getenv("HOME"))
     if not path:match("^/") then
@@ -193,7 +272,6 @@ local function resolvePath(rawPath, baseDir)
     return path
 end
 
--- 상대경로 기준 디렉토리 결정 (우선순위: useRootBaseDir > useParentBaseDir > 현재 파일 폴더)
 local function getEffectiveBaseDir(currentFileDir)
     if useRootBaseDir and rootBaseDir ~= "" then
         local resolvedRoot = rootBaseDir:gsub("^~", os.getenv("HOME")):gsub("/+$", "")
@@ -209,7 +287,6 @@ local function getEffectiveBaseDir(currentFileDir)
     return currentFileDir
 end
 
--- 현재 활성 앱에서 선택되거나 열람 중인 파일 목록 추출
 local function getSelectedFiles()
     local frontApp = hs.application.frontmostApplication()
     local files = {}
@@ -217,7 +294,7 @@ local function getSelectedFiles()
 
     local bundleID = frontApp:bundleID() or ""
 
-    -- [1] Finder: AppleScript로 선택된 항목 추출
+    -- [1] Finder
     if bundleID == "com.apple.finder" then
         local script = [[
             tell application "Finder"
@@ -241,7 +318,7 @@ local function getSelectedFiles()
         return files
     end
 
-    -- [2] qView 및 문서/이미지 뷰어: AXDocument 속성 또는 창 제목에서 경로 추출
+    -- [2] qView 및 문서/이미지 뷰어
     local win = frontApp:focusedWindow()
     if win then
         local docPath = getAXDocumentPath(frontApp)
@@ -263,7 +340,7 @@ local function getSelectedFiles()
         end
     end
 
-    -- [3] 범용 앱: Cmd+C 클립보드 우회 추출 후 기존 클립보드 복원
+    -- [3] 범용 앱: Cmd+C 클립보드 우회 추출
     local prevContents = hs.pasteboard.readAllData()
     hs.pasteboard.clearContents()
     hs.eventtap.keyStroke({"cmd"}, "c", 0)
@@ -289,7 +366,6 @@ local function getSelectedFiles()
     return files
 end
 
--- 대상 폴더에 동일 파일명이 존재할 경우 _1, _2 등의 접미사를 붙여 충돌 방지
 local function getUniqueTargetPath(dir, filename)
     local target = dir .. "/" .. filename
     if not hs.fs.attributes(target) then return target end
@@ -320,29 +396,39 @@ local function executeFileAction(mode, files, rawDestPath)
             local trashDir = os.getenv("HOME") .. "/.Trash"
             local dst = getUniqueTargetPath(trashDir, filename)
             local ok = os.rename(src, dst)
-            if not ok then os.execute(string.format('mv %q %q', src, dst)) end
+            if not ok then
+                os.execute(string.format("mv %s %s", shellEscape(src), shellEscape(dst)))
+            end
             if hs.fs.attributes(dst) then
                 table.insert(historyRecord.items, { src = src, dst = dst })
                 successCount = successCount + 1
+            else
+                dlog("삭제 실패: src=%s -> dst=%s", src, dst)
             end
         else
             local baseDir = getEffectiveBaseDir(currentFileDir)
             local targetDir = resolvePath(rawDestPath, baseDir)
-            os.execute(string.format('mkdir -p %q', targetDir))
+            os.execute("mkdir -p " .. shellEscape(targetDir))
             local dst = getUniqueTargetPath(targetDir, filename)
 
             if mode == "move" then
                 local ok = os.rename(src, dst)
-                if not ok then os.execute(string.format('mv %q %q', src, dst)) end
+                if not ok then
+                    os.execute(string.format("mv %s %s", shellEscape(src), shellEscape(dst)))
+                end
                 if hs.fs.attributes(dst) then
                     table.insert(historyRecord.items, { src = src, dst = dst })
                     successCount = successCount + 1
+                else
+                    dlog("이동 실패: src=%s -> dst=%s", src, dst)
                 end
             elseif mode == "copy" then
-                os.execute(string.format('cp -R %q %q', src, dst))
+                os.execute(string.format("cp -R %s %s", shellEscape(src), shellEscape(dst)))
                 if hs.fs.attributes(dst) then
                     table.insert(historyRecord.items, { src = src, dst = dst })
                     successCount = successCount + 1
+                else
+                    dlog("복사 실패: src=%s -> dst=%s", src, dst)
                 end
             end
         end
@@ -355,7 +441,6 @@ local function executeFileAction(mode, files, rawDestPath)
             hs.alert.show(string.format("%s (%d개)", label, successCount), 0.8)
         end
 
-        -- 이동 또는 삭제 후 다음 파일로 넘어가기 위해 오른쪽 방향키(Right Arrow) 입력
         if mode == "move" or mode == "delete" then
             hs.timer.doAfter(0.05, function()
                 hs.eventtap.keyStroke({}, "right", 0)
@@ -364,7 +449,6 @@ local function executeFileAction(mode, files, rawDestPath)
     end
 end
 
--- 마지막 파일 작업 실행 취소 (Undo)
 function M.undoLastAction()
     if #undoStack == 0 then
         hs.alert.show("취소할 이전 작업이 없습니다.", 1.2)
@@ -379,12 +463,14 @@ function M.undoLastAction()
         if last.mode == "move" or last.mode == "delete" then
             if hs.fs.attributes(item.dst) then
                 local ok = os.rename(item.dst, item.src)
-                if not ok then os.execute(string.format('mv %q %q', item.dst, item.src)) end
+                if not ok then
+                    os.execute(string.format("mv %s %s", shellEscape(item.dst), shellEscape(item.src)))
+                end
                 if hs.fs.attributes(item.src) then restored = restored + 1 end
             end
         elseif last.mode == "copy" then
             if hs.fs.attributes(item.dst) then
-                os.execute(string.format('rm -rf %q', item.dst))
+                os.execute("rm -rf " .. shellEscape(item.dst))
                 restored = restored + 1
             end
         end
@@ -393,7 +479,6 @@ function M.undoLastAction()
     local actionName = (last.mode == "move" and "이동") or (last.mode == "copy" and "복사") or "삭제"
     hs.alert.show(string.format("실행 취소: %s 복구 완료 (%d개)", actionName, restored), 1.5)
 
-    -- 복구된 파일을 다시 보기 위해 왼쪽 방향키(Left Arrow) 입력
     hs.timer.doAfter(0.1, function()
         hs.eventtap.keyStroke({}, "left", 0)
     end)
@@ -403,7 +488,6 @@ end
 -- 4. 목적 폴더 선택 화면 (오버레이) 표시 및 닫기
 -- =========================================================================
 
--- 목적 폴더 선택 화면(오버레이) 닫기 및 리소스 정리
 local function closeOverlay()
     if overlayKeyTap then
         overlayKeyTap:stop()
@@ -413,10 +497,11 @@ local function closeOverlay()
         overlayCanvas:delete()
         overlayCanvas = nil
     end
+    if globalHotkeyTap and not globalHotkeyTap:isEnabled() then
+        globalHotkeyTap:start()
+    end
 end
 
--- 목적 폴더 선택 화면(오버레이) 표시
--- mode: "move"(이동), "copy"(복사), "view"(선택된 파일 없이 조회/설정 편집용)
 local function showDestinationOverlay(mode, files)
     closeOverlay()
     if not M.loadConfig() then return end
@@ -435,7 +520,6 @@ local function showDestinationOverlay(mode, files)
         h = height
     })
 
-    -- 배경 박스
     overlayCanvas[1] = {
         type = "rectangle",
         action = "fill",
@@ -443,7 +527,6 @@ local function showDestinationOverlay(mode, files)
         roundedRectRadii = { xRadius = 12, yRadius = 12 }
     }
 
-    -- 모드별 테두리 색상 및 타이틀 문구 설정
     local strokeColor = { red = 0.9, green = 0.7, blue = 0.2, alpha = 0.85 }
     local titleText = "목적 폴더 선택 화면 (조회 모드 — 선택된 파일 없음)"
     if mode == "move" then
@@ -454,7 +537,6 @@ local function showDestinationOverlay(mode, files)
         titleText = string.format("목적 폴더 선택 — 복사(COPY) (%d개 선택됨)", #files)
     end
 
-    -- 테두리 선
     overlayCanvas[2] = {
         type = "rectangle",
         action = "stroke",
@@ -463,7 +545,6 @@ local function showDestinationOverlay(mode, files)
         roundedRectRadii = { xRadius = 12, yRadius = 12 }
     }
 
-    -- 상단 타이틀 텍스트
     overlayCanvas[3] = {
         type = "text",
         text = titleText,
@@ -472,7 +553,6 @@ local function showDestinationOverlay(mode, files)
         frame = { x = 20, y = 14, w = width - 40, h = 24 }
     }
 
-    -- useRootBaseDir 현재 상태 표시 (F10 토글, F9로 현재 선택 경로 지정)
     local rootDirStatusText = useRootBaseDir
         and string.format("[F10] 루트 폴더 사용 (ON: %s)  |  [F9] 현재 위치로 지정", rootBaseDir ~= "" and rootBaseDir or "미지정")
         or string.format("[F10] 루트 폴더 사용 (OFF: %s)  |  [F9] 현재 위치로 지정", rootBaseDir ~= "" and rootBaseDir or "미지정")
@@ -489,7 +569,6 @@ local function showDestinationOverlay(mode, files)
         frame = { x = 20, y = 40, w = width - 40, h = 18 }
     }
 
-    -- useParentBaseDir 현재 상태 표시 (F11로 즉시 토글 가능)
     local parentDirStatusText = useParentBaseDir
         and "[F11] 부모 폴더 사용 (useParentBaseDir = ON)"
         or "[F11] 부모 폴더 사용 (useParentBaseDir = OFF)"
@@ -506,7 +585,6 @@ local function showDestinationOverlay(mode, files)
         frame = { x = 20, y = 60, w = width - 40, h = 18 }
     }
 
-    -- INI에 정의된 목적지 단축키 목록 렌더링
     local idx = 6
     for i, item in ipairs(destOrder) do
         local yPos = headerHeight + (i - 1) * rowHeight
@@ -530,7 +608,6 @@ local function showDestinationOverlay(mode, files)
         idx = idx + 1
     end
 
-    -- 하단 조작 안내 문구
     overlayCanvas[idx] = {
         type = "text",
         text = "ESC/Enter/F12: 닫기 | [F9]: 루트경로 지정 | [F10]: 루트토글 | [F11]: 부모토글 | [m]: INI 편집",
@@ -539,22 +616,26 @@ local function showDestinationOverlay(mode, files)
         frame = { x = 20, y = height - 26, w = width - 40, h = 20 }
     }
 
-    -- 전체 화면 앱(qView 등) 위에서도 표시되도록 레벨 및 동작 설정
     overlayCanvas:behavior({"canJoinAllSpaces", "fullScreenAuxiliary"})
     overlayCanvas:level(hs.canvas.windowLevels.screenSaver)
     overlayCanvas:show()
 
-    -- 오버레이가 열려 있는 동안의 키 입력 처리
+    -- 기존 globalHotkeyTap이 이벤트를 간섭하지 않도록 일시 정지
+    if globalHotkeyTap and globalHotkeyTap:isEnabled() then
+        globalHotkeyTap:stop()
+    end
+
     overlayKeyTap = hs.eventtap.new({ hs.eventtap.event.types.keyDown }, function(event)
         local flags = event:getFlags()
         local keyCode = event:getKeyCode()
         local char = (event:getCharacters(true) or ""):lower()
+        local baseChar = getBaseCharFromKeyCode(keyCode) or char
 
         -- [닫기] ESC 키
         if keyCode == hs.keycodes.map["escape"] then
             closeOverlay()
             return true
-        -- [닫기] Enter 키 (일반 Return 및 숫자패드 Enter 모두 지원)
+        -- [닫기] Enter 키
         elseif keyCode == hs.keycodes.map["return"] or keyCode == hs.keycodes.map["padenter"] then
             closeOverlay()
             return true
@@ -566,7 +647,7 @@ local function showDestinationOverlay(mode, files)
         elseif flags.cmd and flags.ctrl and not flags.alt and not flags.shift and keyCode == hs.keycodes.map["/"] then
             closeOverlay()
             return true
-        -- [루트 경로 지정] F9 키 : 현재 선택된 파일/폴더의 폴더 경로로 rootBaseDir 업데이트 후 오버레이 갱신
+        -- [루트 경로 지정] F9 키
         elseif not flags.cmd and not flags.ctrl and not flags.alt and not flags.shift and keyCode == hs.keycodes.map["f9"] then
             hs.timer.doAfter(0, function()
                 if setRootBaseDirFromCurrentSelection() then
@@ -574,30 +655,29 @@ local function showDestinationOverlay(mode, files)
                 end
             end)
             return true
-        -- [옵션 토글] F10 키 : useRootBaseDir 즉시 토글 후 오버레이 화면 갱신
+        -- [옵션 토글] F10 키
         elseif not flags.cmd and not flags.ctrl and not flags.alt and not flags.shift and keyCode == hs.keycodes.map["f10"] then
             toggleUseRootBaseDir()
             showDestinationOverlay(mode, files)
             return true
-        -- [옵션 토글] F11 키 : useParentBaseDir 즉시 토글 후 오버레이 화면 갱신
+        -- [옵션 토글] F11 키
         elseif not flags.cmd and not flags.ctrl and not flags.alt and not flags.shift and keyCode == hs.keycodes.map["f11"] then
             toggleUseParentBaseDir()
             showDestinationOverlay(mode, files)
             return true
-        -- [설정 편집] 단독 m 키 (모든 오버레이 모드에서 INI 설정 파일 열기)
+        -- [설정 편집] 단독 m 키
         elseif not flags.cmd and not flags.ctrl and not flags.alt and not flags.shift and keyCode == hs.keycodes.map["m"] then
             closeOverlay()
             M.openConfig()
             return true
-        -- [파일 작업 실행] 이동/복사 모드에서 등록된 목적지 단축키 입력 시 실행
-        elseif mode ~= "view" and not flags.cmd and not flags.ctrl and not flags.alt and destinations[char] then
-            local targetRaw = destinations[char]
+        -- [파일 작업 실행] 이동/복사 모드에서 등록된 목적지 단축키 입력 시 실행 (한/영 무관 baseChar 기준 매칭)
+        elseif mode ~= "view" and not flags.cmd and not flags.ctrl and not flags.alt and baseChar and destinations[baseChar] then
+            local targetRaw = destinations[baseChar]
             closeOverlay()
             executeFileAction(mode, files, targetRaw)
             return true
         end
 
-        -- 오버레이가 열려 있는 동안 그 외 키 입력은 하위 앱으로 전달되지 않도록 차단
         return true
     end)
     overlayKeyTap:start()
@@ -607,7 +687,6 @@ end
 -- 5. 트리거 및 유틸리티 함수
 -- =========================================================================
 
--- 파일 작업 트리거
 function M.trigger(mode, rawDestPath)
     hs.timer.doAfter(0, function()
         M.loadConfig()
@@ -632,7 +711,6 @@ function M.trigger(mode, rawDestPath)
     end)
 end
 
--- 파일 관리 모드 진입/종료 내부 핸들러 (ModeManager가 호출)
 local function enterFileManageMode()
     isFileManageMode = true
     if curStates then curStates.fileManageMode = true end
@@ -646,7 +724,6 @@ local function exitFileManageMode()
     closeOverlay()
 end
 
--- 파일 관리 모드 전환 함수 (ModeManager에 위임)
 function M.toggleMode()
     if ModeManager then
         ModeManager.toggle("filer")
@@ -661,16 +738,6 @@ function M.toggleMode()
     end
 end
 
--- 물리 keyCode를 소문자 단일 문자로 변환하는 헬퍼
-local function getBaseCharFromKeyCode(keyCode)
-    local keyStr = hs.keycodes.map[keyCode]
-    if keyStr and #keyStr == 1 then
-        return keyStr:lower()
-    end
-    return nil
-end
-
--- 현재 선택/열람 중인 파일을 Finder에서 선택된 상태로 열기
 function M.revealInFinder()
     hs.timer.doAfter(0, function()
         local files = getSelectedFiles()
@@ -680,7 +747,7 @@ function M.revealInFinder()
         end
 
         if #files == 1 then
-            os.execute(string.format('open -R %q', files[1]))
+            os.execute("open -R " .. shellEscape(files[1]))
             return
         end
 
@@ -701,7 +768,6 @@ function M.revealInFinder()
     end)
 end
 
--- 마지막으로 선택되었던 파일이 있던 폴더를 Finder에서 열기
 function M.openLastFolderInFinder()
     hs.timer.doAfter(0, function()
         local targetDir = lastSelectedDir
@@ -718,7 +784,7 @@ function M.openLastFolderInFinder()
             return
         end
 
-        os.execute(string.format('open %q', targetDir))
+        os.execute("open " .. shellEscape(targetDir))
     end)
 end
 
@@ -729,7 +795,6 @@ end
 function M.init()
     M.loadConfig()
 
-    -- ModeManager에 "filer" 모드 등록
     if ModeManager then
         ModeManager.register("filer", {
             label = "File Manage 🇺🇸 ABC",
